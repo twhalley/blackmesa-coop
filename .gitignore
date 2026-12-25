@@ -1,0 +1,4 @@
+# Local settings, including the join password. Never commit.
+config.env
+*.log
+__pycache__/

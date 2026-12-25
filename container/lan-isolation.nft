@@ -1,0 +1,27 @@
+# Loaded by run-server.sh into the container's own network namespace, before
+# the game server starts.
+#
+# The server may talk to the internet (Steam) and may answer anyone who talks
+# to it, but it may not open connections of its own to private addresses: the
+# router's admin page, other devices on the home network, or this PC.
+# Without this, podman's default networking lets a container reach all three.
+table inet bmcoop {
+	chain output {
+		type filter hook output priority filter; policy accept;
+
+		oifname "lo" accept
+
+		# Replies to players, including players on the home network.
+		ct state established,related accept
+
+		# Name lookups go to podman's forwarder and nowhere else on the host.
+		ip daddr 169.254.1.1 udp dport 53 accept
+		ip daddr 169.254.1.1 tcp dport 53 accept
+
+		# Private, link-local, carrier-NAT, multicast and reserved ranges.
+		ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } counter reject with icmp type admin-prohibited
+
+		# The game server is IPv4 only; nothing needs IPv6.
+		meta nfproto ipv6 counter reject
+	}
+}

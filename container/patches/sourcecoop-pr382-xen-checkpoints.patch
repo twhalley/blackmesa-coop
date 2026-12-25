@@ -1,0 +1,141 @@
+diff --git a/edt/bms/bm_c4a1c1.edt b/edt/bms/bm_c4a1c1.edt
+index dfa7e3d7..06e98411 100644
+--- a/edt/bms/bm_c4a1c1.edt
++++ b/edt/bms/bm_c4a1c1.edt
+@@ -116,7 +116,7 @@
+ 		{
+ 			"origin"	"8560 3304 6904"
+ 			"angles"	"0 240 0"
+-			"triggerid"	"2908543"
++			"triggerid"	"2926376"
+ 			"output"	"OnStartTouch"
+ 		}
+ 		"puzzle1"
+@@ -125,11 +125,11 @@
+ 			"angles"	"0 225 0"
+ 			"touchid"	"forcefield_trigger_elevator1"
+ 		}
+-		"puzzle2"
+-		{
+-			"touchid"	"3929216"
+-			"angles"	"0 327 0"
+-		}
++		//"puzzle2"
++		//{
++		//	"touchid"	"3929216"
++		//	"angles"	"0 327 0"
++		//}
+ 		"puzzle3"
+ 		{
+ 			"origin"	"7508 3237 6535"
+diff --git a/edt/bms/bm_c4a2b.edt b/edt/bms/bm_c4a2b.edt
+index db6a03b6..9d83262d 100644
+--- a/edt/bms/bm_c4a2b.edt
++++ b/edt/bms/bm_c4a2b.edt
+@@ -87,14 +87,14 @@
+ 		{
+ 			"origin"	"1752 -1890 1594"
+ 			"angles"	"0 -45 0"
+-			"triggerid"	"3213876"
++			"triggerid"	"3190576"
+ 			"output"	"OnTrigger"
+ 		}
+ 		"gonarch fight"
+ 		{
+ 			"origin"	"-521 -1753 1408"
+ 			"angles"	"0 -153 0"
+-			"triggerid"	"3024008"
++			"triggerid"	"3142468"
+ 			"output"	"OnTrigger"
+ 			"bringall"	"1"
+ 		}
+@@ -133,7 +133,7 @@
+ 		{
+ 			"origin"	"-313 -5041 1398"
+ 			"angles"	"0 45 0"
+-			"triggerid"	"3231904"
++			"triggerid"	"3350364"
+ 			"output"	"OnTrigger"
+ 		}
+ 	}
+diff --git a/edt/bms/bm_c4a2c.edt b/edt/bms/bm_c4a2c.edt
+index 6d3901d4..493803e1 100644
+--- a/edt/bms/bm_c4a2c.edt
++++ b/edt/bms/bm_c4a2c.edt
+@@ -74,7 +74,7 @@
+ 		{
+ 			"origin"	"10328 -2424 -984"
+ 			"angles"	"0 -90 0"
+-			"triggerid"	"5592044"
++			"triggerid"	"5601071"
+ 			"output"	"OnTrigger"
+ 			"bringall"	"1"
+ 		}
+@@ -89,7 +89,7 @@
+ 		{
+ 			"origin"	"12479 259 -2127"
+ 			"angles"	"0 -55 0"
+-			"triggerid"	"3059220"
++			"triggerid"	"3068247"
+ 			"output"	"OnTrigger"
+ 		}
+ 		"puzzle 2"
+@@ -128,14 +128,14 @@
+ 			"output"	"OnBreak"
+ 			"bringall"	"1"
+ 		}
+-		"gonarch second chase end"
+-		{
+-			"origin"	"1183 -1717 -1867"
+-			"angles"	"0 -45 0"
+-			"triggerid"	"2311176"
+-			"output"	"OnTrigger"
+-			"bringall"	"1"
+-		}
++		//"gonarch second chase end"
++		//{
++		//	"origin"	"1183 -1717 -1867"
++		//	"angles"	"0 -45 0"
++		//	"triggerid"	"2311176"
++		//	"output"	"OnTrigger"
++		//	"bringall"	"1"
++		//}
+ 		"gonarch fight up"
+ 		{
+ 			"origin"	"1363 -3141 -1867"
+diff --git a/edt/bms/bm_c4a3a.edt b/edt/bms/bm_c4a3a.edt
+index 44406540..21fa79c3 100644
+--- a/edt/bms/bm_c4a3a.edt
++++ b/edt/bms/bm_c4a3a.edt
+@@ -95,7 +95,7 @@
+ 			"followid" 	"agrunt_elevator_prop"
+ 			"origin"	"0 0 -50"
+ 			"angles"	"0 -90 0"
+-			"triggerid"	"3483674"
++			"triggerid"	"agrun_elevator_button"
+ 			"output"	"OnPressed"
+ 			"bringall" 	"1"
+ 		}
+@@ -103,17 +103,17 @@
+ 		{
+ 			"origin"	"3072 4488 -1689"
+ 			"angles"	"0 270 0"
+-			"triggerid"	"4162581"
++			"triggerid"	"4188077"
+ 			"output"	"OnPressed"
+ 		}
+ 		"second elevator"
+ 		{
+-			"followid" 	"4744958"
++			"followid" 	"village_elevator"
+ 			"origin"	"0 0 -50"
+ 			"angles"	"0 -90 0"
+-			"triggerid"	"4744955"
++			"triggerid"	"village_elevator_button"
+ 			"output"	"OnPressed"
+ 			"bringall" 	"1"
+ 		}
+ 	}
+-}
++}
+\ No newline at end of file

@@ -1,0 +1,65 @@
+--- a/bs_c1m0a.edt
++++ b/bs_c1m0a.edt
+@@ -83,20 +83,6 @@
+ 			"bringall" "1"
+ 			"bringall_radius" "96"
+ 		}
+-		"auto_lock_2992700_OnCase01"
+-		{
+-			"triggerid" "2992700"
+-			"output" "OnCase01"
+-			"bringall" "1"
+-			"bringall_radius" "96"
+-		}
+-		"auto_lock_2992700_OnCase02"
+-		{
+-			"triggerid" "2992700"
+-			"output" "OnCase02"
+-			"bringall" "1"
+-			"bringall_radius" "96"
+-		}
+ 		"auto_lock_2995269_OnFullyClosed"
+ 		{
+ 			"triggerid" "2995269"
+@@ -118,13 +104,6 @@
+ 			"bringall" "1"
+ 			"bringall_radius" "96"
+ 		}
+-		"auto_lock_7338673_OnTrigger"
+-		{
+-			"triggerid" "7338673"
+-			"output" "OnTrigger"
+-			"bringall" "1"
+-			"bringall_radius" "96"
+-		}
+ 		"auto_lockroot_3669387_OnTrigger"
+ 		{
+ 			"triggerid" "3669387"
+@@ -167,11 +146,6 @@
+ 			"bringall" "1"
+ 			"bringall_radius" "96"
+ 		}
+-		"auto_save_1672925_OnFullyClosed"
+-		{
+-			"triggerid" "1672925"
+-			"output" "OnFullyClosed"
+-		}
+ 		"auto_save_3502881_OnTrigger"
+ 		{
+ 			"triggerid" "3502881"
+--- a/bs_c2m0a.edt
++++ b/bs_c2m0a.edt
+@@ -71,13 +71,6 @@
+ 			"bringall" "1"
+ 			"bringall_radius" "96"
+ 		}
+-		"auto_lock_2586693_OnEndTouch"
+-		{
+-			"triggerid" "2586693"
+-			"output" "OnEndTouch"
+-			"bringall" "1"
+-			"bringall_radius" "96"
+-		}
+ 		"auto_lock_2586785_OnEndTouch"
+ 		{
+ 			"triggerid" "2586785"

@@ -1,0 +1,540 @@
+#!/usr/bin/env bash
+# bmcoop: a private Black Mesa co-op server (SourceCoop) in a rootless podman
+# container, with a second profile for the Blue Shift mod.
+# Settings live in config.env (create it with: ./bmcoop init <folder>). See README.md.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+CONFIG=$HERE/config.env
+NAME=bmcoop
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'bmcoop: %s\n' "$*" >&2; exit 1; }
+
+# --- settings (defaults; config.env overrides) ----------------------------------
+DATA_DIR=
+PORT=27015
+BIND_ADDRESS=
+MAX_PLAYERS=8
+SERVER_NAME="Black Mesa co-op"
+SERVER_PASSWORD=
+ADMINS=
+MEMORY_LIMIT=5g
+LAN_ISOLATION=on
+PUBLIC_LISTING=off
+CLIENT_GAME_DIR=
+BSHIFT_SOURCE=
+# shellcheck disable=SC1090
+[ -f "$CONFIG" ] && . "$CONFIG"
+
+# Per profile: the game folder inside the server, and the campaign's first map.
+declare -A GAME_FOLDER=([bm]=bms [bshift]=bshift)
+declare -A FIRST_MAP=([bm]=bm_c0a0a [bshift]=bs_c0m0a)
+
+need_config() {
+  [ -f "$CONFIG" ] || die "no config.env yet. Run: ./bmcoop init <folder for the server files>"
+  [ -n "$DATA_DIR" ] || die "DATA_DIR is empty in config.env"
+  [ -d "$(dirname "$DATA_DIR")" ] || die "the folder holding DATA_DIR ($DATA_DIR) does not exist. Is the drive mounted?"
+  mkdir -p "$DATA_DIR"/{run,state,logs}
+}
+
+installed() { [ -f "$DATA_DIR/server/${GAME_FOLDER[$1]}/addons/bmcoop-installed.env" ]; }
+
+# --- container plumbing ---------------------------------------------------------
+# The image holds only Debian and a few libraries, so its tag is the hash of
+# the Containerfile: edit that file and the next command rebuilds.
+image() { printf 'localhost/bmcoop:%s' "$(sha256sum "$HERE/Containerfile" | cut -c1-12)"; }
+
+ensure_image() {
+  local img
+  img=$(image)
+  podman image exists "$img" && return 0
+  say "building the container image ($img), about a minute"
+  # Containerfile on stdin: no build context, so nothing from this folder
+  # (config.env included) is ever sent to the build.
+  podman build -q -t "$img" - < "$HERE/Containerfile" >/dev/null
+}
+
+# Flags shared by every container this tool starts: no root, no capabilities,
+# read-only system, no core dumps, and only the data folder mounted writable.
+set_run_flags() {
+  RUN=(--userns=keep-id --cap-drop=ALL --security-opt=no-new-privileges --read-only
+       --tmpfs "/tmp:rw,size=256m,mode=1777" --pids-limit=512 --ulimit core=0:0
+       --env-file "$HERE/versions.env" -e HOME=/data/home
+       -v "$DATA_DIR":/data -v "$HERE/container":/opt/bmcoop:ro)
+}
+
+one_shot() { podman run --rm "${RUN[@]}" "$@"; }
+
+is_running() { [ "$(podman inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" = true ]; }
+running_profile() { podman inspect -f '{{index .Config.Labels "bmcoop.profile"}}' "$NAME" 2>/dev/null; }
+refuse_if_running() { ! is_running || die "the server is running. Stop it first: ./bmcoop stop"; }
+
+console_lines() { podman logs "$NAME" 2>&1 | tr -d '\r'; }
+
+# Type one line into the server console. Fails rather than hangs if nothing is reading.
+console_send() {
+  local fifo=$DATA_DIR/run/console.in
+  [ -p "$fifo" ] || return 1
+  printf '%s\n' "$1" | timeout 3 tee "$fifo" >/dev/null
+}
+
+# Is the game server answering the join handshake? Asked from inside the container.
+alive() { podman exec "$NAME" python3 /opt/bmcoop/ping.py --port "$PORT" --quiet; }
+
+# The server's own "status" report: its name, the map, and who is connected.
+server_status() {
+  local before
+  before=$(console_lines | wc -l)
+  console_send status || return 1
+  sleep 1.5
+  console_lines | tail -n +"$((before + 1))" | grep -E '^(hostname|map|players) *:|^#' || true
+}
+
+# --- commands -------------------------------------------------------------------
+cmd_init() {
+  [ ! -f "$CONFIG" ] || die "config.env already exists. Edit it instead."
+  local data=${1:-} raw pw bshift='' client='' vdf lib line
+  [ -n "$data" ] || die "usage: ./bmcoop init <folder for the server files>     (about 52 GB with Blue Shift)"
+  [ -d "$(dirname "$data")" ] || die "the folder that should hold $data does not exist. Is the drive mounted?"
+
+  raw=$(head -c 2048 /dev/urandom | LC_ALL=C tr -dc 'a-km-z2-9' | cut -c1-12)
+  [ "${#raw}" -eq 12 ] || die "could not generate a password"
+  pw=${raw:0:4}-${raw:4:4}-${raw:8:4}
+
+  # Look for the game and the Blue Shift mod in the local Steam libraries.
+  vdf=$HOME/.local/share/Steam/steamapps/libraryfolders.vdf
+  if [ -f "$vdf" ]; then
+    while IFS= read -r lib; do
+      line=$lib/steamapps/common/Black\ Mesa
+      [ -f "$line/bms/steam.inf" ] && client=$line
+      line=$lib/steamapps/workshop/content/362890/2424633574/bshift
+      [ -f "$line/gameinfo.txt" ] && bshift=$line
+    done < <(awk -F'"' '$2 == "path" { print $4 }' "$vdf")
+  fi
+
+  (
+    umask 077
+    while IFS= read -r line; do
+      case "$line" in
+        DATA_DIR=*)        printf 'DATA_DIR=%q\n' "$data" ;;
+        SERVER_PASSWORD=*) printf 'SERVER_PASSWORD=%s\n' "$pw" ;;
+        CLIENT_GAME_DIR=*) printf 'CLIENT_GAME_DIR=%q\n' "$client" ;;
+        BSHIFT_SOURCE=*)   printf 'BSHIFT_SOURCE=%q\n' "$bshift" ;;
+        *)                 printf '%s\n' "$line" ;;
+      esac
+    done < "$HERE/config.env.example" > "$CONFIG"
+  )
+  say "wrote $CONFIG"
+  say "  server files:   $data"
+  say "  join password:  $pw   (generated; change it in config.env if you like)"
+  say "  game client:    ${client:-not found in your Steam libraries (set CLIENT_GAME_DIR if it is installed)}"
+  say "  Blue Shift mod: ${bshift:-not found in your Steam libraries (subscribe to it, then set BSHIFT_SOURCE)}"
+  say "next: ./bmcoop install"
+}
+
+cmd_build() { ensure_image; say "image ready: $(image)"; }
+
+# Give the server the same map archives as the game client on this PC.
+sync_maps() {
+  if [ -z "$CLIENT_GAME_DIR" ] || [ ! -f "$CLIENT_GAME_DIR/bms/steam.inf" ]; then
+    say "note: no Black Mesa game client set (CLIENT_GAME_DIR), so the server's maps were not checked against it"
+    return 0
+  fi
+  local rc=0
+  one_shot -v "$CLIENT_GAME_DIR/bms":/mnt/client-bms:ro "$(image)" /opt/bmcoop/sync-maps.sh || rc=$?
+  [ "$rc" = 0 ] || [ "$rc" = 3 ] || die "syncing maps from the game client failed"
+}
+
+install_bm() {   # $1 = install | update | repair
+  local mode=$1
+  if [ "$mode" = install ] && [ -x "$DATA_DIR/server/srcds_linux" ]; then
+    say "Black Mesa dedicated server is already downloaded (./bmcoop update fetches a newer build)"
+  else
+    one_shot -e "STEAMCMD_VALIDATE=$([ "$mode" = repair ] && echo 1 || echo 0)" "$(image)" /opt/bmcoop/install-server.sh
+  fi
+  sync_maps
+  one_shot "$(image)" /opt/bmcoop/install-addons.sh bms
+}
+
+install_bshift() {
+  [ -n "$BSHIFT_SOURCE" ] || die "BSHIFT_SOURCE is empty in config.env (the mod's bshift folder in your Steam workshop content)"
+  [ -f "$BSHIFT_SOURCE/gameinfo.txt" ] || die "no gameinfo.txt in BSHIFT_SOURCE ($BSHIFT_SOURCE). Subscribe to the mod in Steam and let it download."
+  [ -x "$DATA_DIR/server/srcds_linux" ] || die "install the Black Mesa server first: ./bmcoop install"
+  one_shot -v "$BSHIFT_SOURCE":/mnt/bshift:ro "$(image)" /opt/bmcoop/install-bshift.sh
+}
+
+cmd_install() {
+  local what=${1:-bm}
+  need_config; refuse_if_running; ensure_image; set_run_flags
+  case "$what" in
+    bm)     install_bm install ;;
+    bshift) install_bshift ;;
+    *)      die "install what? Use: ./bmcoop install [bm|bshift]" ;;
+  esac
+  say "done. Next: ./bmcoop start $what"
+}
+
+# After a game update: fetch the new server build and put everything back on
+# top of it. "repair" also makes SteamCMD verify every file.
+cmd_update() {
+  local mode=${1:-update}
+  need_config; refuse_if_running; ensure_image; set_run_flags
+  install_bm "$mode"
+  if installed bshift; then install_bshift; fi
+  say "done. Run ./bmcoop doctor to check the result."
+}
+
+cmd_start() {
+  local profile=bm map='' fresh=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+      bm|bshift) profile=$arg ;;
+      --fresh)   fresh=1 ;;
+      -*)        die "unknown option $arg" ;;
+      *)         map=$arg ;;
+    esac
+  done
+  need_config; ensure_image; set_run_flags
+  if is_running; then die "already running (profile $(running_profile)). Stop it first: ./bmcoop stop"; fi
+  [ -n "$SERVER_PASSWORD" ] || die "SERVER_PASSWORD is empty in config.env. Refusing to start an open server."
+  # One command does the lot: anything not installed yet is installed first.
+  if ! installed bm; then
+    say "the Black Mesa server is not installed yet, doing that first (about 35 GB to download)"
+    install_bm install
+  fi
+  if [ "$profile" = bshift ] && ! installed bshift; then
+    say "Blue Shift is not installed yet, doing that first"
+    install_bshift
+  fi
+
+  # The one capability the container ever gets: it lets the start-up script
+  # load the rules that wall the server off from the home network, and is
+  # given up before the game server itself starts (see container/run-server.sh).
+  local lock=()
+  case "$LAN_ISOLATION" in
+    on)  lock=(--cap-add=NET_ADMIN) ;;
+    off) say "warning: LAN_ISOLATION=off, the server can reach your router and other devices on your network" ;;
+    *)   die "LAN_ISOLATION in config.env must be on or off" ;;
+  esac
+
+  local saved=$DATA_DIR/state/$profile.map resumed=''
+  if [ -z "$map" ] && [ "$fresh" = 0 ] && [ -s "$saved" ]; then
+    map=$(head -n1 "$saved")
+    resumed=" (resuming; use --fresh to start the campaign over)"
+  fi
+  [ -n "$map" ] || map=${FIRST_MAP[$profile]}
+
+  # One console log per session; the one before is kept alongside it.
+  local logfile=$DATA_DIR/logs/console.log
+  if [ -f "$logfile" ]; then mv -f "$logfile" "$logfile.previous"; fi
+
+  export SERVER_PASSWORD   # handed over by name below, so it never shows in a process list
+  podman run -d --name "$NAME" --replace "${RUN[@]}" "${lock[@]}" \
+    --label "bmcoop.profile=$profile" --memory "$MEMORY_LIMIT" --restart=on-failure:3 \
+    --log-driver k8s-file --log-opt "path=$logfile" --log-opt max-size=20m \
+    -p "${BIND_ADDRESS:+$BIND_ADDRESS:}$PORT:$PORT/udp" \
+    -e PORT="$PORT" -e MAX_PLAYERS="$MAX_PLAYERS" -e SERVER_NAME="$SERVER_NAME" \
+    -e SERVER_PASSWORD -e ADMINS="$ADMINS" -e START_MAP="$map" \
+    -e LAN_ISOLATION="$LAN_ISOLATION" -e PUBLIC_LISTING="$PUBLIC_LISTING" \
+    "$(image)" /opt/bmcoop/run-server.sh "$profile" >/dev/null
+
+  say "starting profile $profile on map $map$resumed"
+  local up=0 steam=0
+  for _ in $(seq 1 90); do
+    sleep 2
+    if ! is_running; then
+      console_lines | tail -n 30
+      die "the server exited while starting. Its last console lines are above."
+    fi
+    if alive; then up=1; break; fi
+  done
+  [ "$up" = 1 ] || die "the server did not come up within 3 minutes. See: ./bmcoop logs"
+
+  # Nobody can join until the server has logged in to Steam.
+  for _ in $(seq 1 15); do
+    if console_lines | grep -c 'Connection to Steam servers successful' >/dev/null; then steam=1; break; fi
+    sleep 2
+  done
+  say "the server is up"
+  [ "$steam" = 1 ] || say "warning: it has not logged in to Steam yet, and nobody can join until it does. Check: ./bmcoop logs"
+  say
+  cmd_info
+}
+
+cmd_stop() {
+  if ! podman container exists "$NAME"; then say "not running"; return 0; fi
+  if is_running; then
+    # Keep everyone's weapons and ammo for next time. SourceCoop only writes a
+    # save while people are connected, so an empty server keeps the last one.
+    console_send "sc_save bmcoop_$(running_profile)" 2>/dev/null && sleep 1
+    say "stopping (asking the server to quit)"
+    podman stop -t 40 "$NAME" >/dev/null
+  fi
+  say "stopped"
+}
+
+cmd_status() {
+  need_config
+  if ! is_running; then
+    say "stopped"
+    local f
+    for f in "$DATA_DIR"/state/*.map; do
+      [ -s "$f" ] && say "  $(basename "$f" .map): last map $(head -n1 "$f")"
+    done
+    return 0
+  fi
+  say "running, profile $(running_profile)"
+  local report
+  report=$(server_status) || report=''
+  if [ -z "$report" ]; then say "  (the server is not answering its console yet)"; return 0; fi
+  printf '%s\n' "$report" | sed -n -E 's/^map +: +([^ ]+).*/  map      \1/p; s/^players +: +(.*)/  players  \1/p'
+  # One row per person: name, Steam ID, time connected, ping, address.
+  printf '%s\n' "$report" | grep -E '^# *[0-9]' | sed 's/^/  /' || true
+}
+
+# What to send to the people joining.
+cmd_info() {
+  need_config
+  local lan pub
+  lan=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit }}')
+  # srcds prints the address Steam sees it at, so no "what is my IP" site is needed.
+  pub=$(console_lines 2>/dev/null | awk '/\[STEAM\] +Public IP is/ { ip = $NF } END { sub(/\.$/, "", ip); print ip }')
+  [ -n "$pub" ] || pub='<your public IP>'
+  [ -n "$lan" ] || lan='<LAN address of this PC>'
+  # The home-network line comes first: it is the one the person at this PC needs,
+  # and the public address gets no answer from inside the same network.
+  say "To join, open the game console (the ~ key) and enter:"
+  say ""
+  say "  You, on this PC (and anyone else in your house):"
+  say "    password $SERVER_PASSWORD"
+  say "    connect $lan:$PORT"
+  say ""
+  say "  Friends, over the internet:"
+  say "    password $SERVER_PASSWORD"
+  say "    connect $pub:$PORT"
+  say ""
+  say "The internet address only works from outside your house, and only once the"
+  say "router forwards UDP $PORT to $lan. From this PC always use $lan."
+  if [ "$(running_profile)" = bshift ]; then
+    say "Blue Shift: everyone must have the mod loaded before connecting. See README.md."
+  fi
+}
+
+cmd_cmd() {
+  [ $# -gt 0 ] || die 'usage: ./bmcoop cmd <console command>    e.g. ./bmcoop cmd status'
+  need_config
+  is_running || die "the server is not running"
+  local before
+  before=$(console_lines | wc -l)
+  console_send "$*" || die "the server is not reading its console"
+  sleep 1.5
+  console_lines | tail -n +"$((before + 1))"
+}
+
+# Weapons and ammo carry over between maps by themselves, but not across a
+# server restart, and not for someone who drops out and rejoins. "save" writes
+# what everyone connected is carrying; "load" hands it back to everyone
+# connected (or to one player), so it has to be run after people have joined.
+cmd_save() { is_running || die "the server is not running"; cmd_cmd "sc_save bmcoop_$(running_profile)"; }
+cmd_load() {
+  is_running || die "the server is not running"
+  local who=${1:-}
+  [[ $who != *[\"\;]* ]] || die "that player name cannot be passed to the console; use part of it"
+  cmd_cmd "sc_load bmcoop_$(running_profile)${who:+ \"$who\"}"
+}
+
+cmd_console() {
+  need_config
+  is_running || die "the server is not running"
+  local line
+  say "server console. Type a command and press Enter; Ctrl-D leaves (the server keeps running)."
+  podman logs -f --tail 25 "$NAME" 2>&1 | tr -d '\r' &
+  local follower=$!
+  # shellcheck disable=SC2064
+  trap "kill $follower 2>/dev/null || true" EXIT
+  while IFS= read -r line; do
+    console_send "$line" || break
+  done
+}
+
+cmd_logs() { podman logs -f --tail "${1:-80}" "$NAME" 2>&1 | tr -d '\r'; }
+
+# The value of one key in a Steam "key=value" file such as steam.inf.
+inf_value() { tr -d '\r' < "$1" | awk -F= -v k="$2" '$1 == k { print $2; exit }'; }
+
+cmd_doctor() {
+  local problems=0
+  ok()   { say "  ok    $*"; }
+  warn() { say "  FIX   $*"; problems=$((problems + 1)); }
+  note() { say "  note  $*"; }
+
+  say "Settings"
+  if [ ! -f "$CONFIG" ]; then
+    warn "no config.env yet: ./bmcoop init <folder for the server files>"
+    return 1
+  fi
+  if [ "$(stat -c %a "$CONFIG")" = 600 ]; then ok "config.env is private (mode 600)"
+  else warn "config.env can be read by other users: chmod 600 config.env"; fi
+  if [[ $SERVER_PASSWORD =~ ^[A-Za-z0-9._~+=-]{6,64}$ ]]; then ok "join password is set"
+  else warn "SERVER_PASSWORD is empty, too short, or has characters the server cannot take"; fi
+  if [ -d "$DATA_DIR" ]; then
+    ok "data folder $DATA_DIR ($(df -h --output=avail "$DATA_DIR" | tail -n1 | tr -d ' ') free)"
+  else
+    warn "data folder $DATA_DIR does not exist (drive not mounted, or ./bmcoop install not run yet)"
+  fi
+
+  say "Server"
+  if podman image exists "$(image)"; then ok "container image $(image)"
+  else note "container image not built yet (built automatically on install or start)"; fi
+  local server=$DATA_DIR/server marker
+  if [ -f "$server/bms/steam.inf" ]; then
+    ok "Black Mesa dedicated server installed, game version $(inf_value "$server/bms/steam.inf" PatchVersion)"
+  else
+    warn "dedicated server not installed: ./bmcoop install"
+  fi
+  for marker in "$server"/bms/addons/bmcoop-installed.env "$server"/bshift/addons/bmcoop-installed.env; do
+    [ -f "$marker" ] || continue
+    ok "$(basename "$(dirname "$(dirname "$marker")")") add-ons: $(grep -v '^#' "$marker" | paste -sd' ')"
+  done
+  [ -f "$server/bms/addons/bmcoop-installed.env" ] || warn "SourceCoop is not installed: ./bmcoop install"
+  [ -f "$server/bshift/addons/bmcoop-installed.env" ] || note "Blue Shift profile not installed (optional): ./bmcoop install bshift"
+
+  # The game client on this PC is the yardstick: friends' copies update the same way.
+  if [ -f "$server/bms/steam.inf" ] && [ -n "$CLIENT_GAME_DIR" ] && [ -f "$CLIENT_GAME_DIR/bms/bin/server_srv.so" ]; then
+    if cmp -s "$CLIENT_GAME_DIR/bms/bin/server_srv.so" "$server/bms/bin/server_srv.so"; then
+      ok "server and your game client are the same game build"
+      if cmp -s "$CLIENT_GAME_DIR/bms/bms_maps_dir.vpk" "$server/bms/bms_maps_dir.vpk"; then ok "server maps match your game client"
+      else warn "server maps differ from your game client (players would be refused with 'map differs'): ./bmcoop stop && ./bmcoop install"; fi
+    else
+      warn "your game client is a different build from the server (the game has updated). See 'After a game update' in README.md before running ./bmcoop update"
+    fi
+  elif [ -f "$server/bms/steam.inf" ]; then
+    note "no game client set (CLIENT_GAME_DIR), so server and client versions were not compared"
+  fi
+  if [ -f "$server/bshift/addons/bmcoop-installed.env" ] && [ -f "$BSHIFT_SOURCE/bshift_maps_dir.vpk" ]; then
+    if cmp -s "$BSHIFT_SOURCE/bshift_maps_dir.vpk" "$server/bshift/bshift_maps_dir.vpk"; then ok "server's Blue Shift copy matches the mod in your Steam library"
+    else warn "the Blue Shift mod has updated in Steam since the server copied it: ./bmcoop stop && ./bmcoop install bshift (its co-op map configs may need updating too)"; fi
+  fi
+
+  say "Network"
+  local lan pub rules=/etc/ufw/user.rules
+  lan=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit }}')
+  note "this PC's LAN address is ${lan:-unknown}: forward UDP $PORT to it on the router (UDP only, never TCP)"
+  if is_running; then
+    if alive; then ok "server is running (profile $(running_profile)) and answering the join handshake on UDP $PORT"
+    else warn "container is running but the server is not answering yet: ./bmcoop logs"; fi
+    if console_lines | grep -c 'Connection to Steam servers successful' >/dev/null; then ok "server is logged in to Steam"
+    else warn "server has not logged in to Steam, so nobody can join: ./bmcoop logs"; fi
+    # The same handshake through the published port, the way another PC reaches it.
+    if command -v python3 >/dev/null 2>&1; then
+      local via=${BIND_ADDRESS:-${lan:-127.0.0.1}}
+      if python3 -I "$HERE/container/ping.py" --host "$via" --port "$PORT" --quiet; then ok "reachable from this PC at $via:$PORT"
+      else warn "not reachable from this PC at $via:$PORT, although the server is answering inside its container"; fi
+    fi
+    # RCON listens on TCP inside the container; make sure it is not reachable from this PC.
+    if timeout 2 bash -c "exec 3<>/dev/tcp/${BIND_ADDRESS:-${lan:-127.0.0.1}}/$PORT" 2>/dev/null; then
+      warn "TCP port $PORT is reachable on this PC. It should not be: only UDP is published"
+    else
+      ok "TCP $PORT (remote console) is not reachable"
+    fi
+    # Nothing in the container may hold a capability once the server is up.
+    # (The shell doing the looking is skipped: podman exec hands it the start-up set.)
+    local caps
+    # shellcheck disable=SC2016
+    caps=$(podman exec "$NAME" bash -c 'for s in /proc/[0-9]*/status; do [ "$s" = "/proc/$$/status" ] && continue; while read -r k v; do case "$k" in CapPrm:|CapEff:|CapAmb:) [ -z "${v//0/}" ] || echo "$s $k $v" ;; esac; done < "$s"; done' 2>/dev/null || true)
+    if [ -z "$caps" ]; then ok "no process in the container holds any privilege"
+    else warn "a process in the container holds privileges it should have dropped: $(printf '%s' "$caps" | head -n1)"; fi
+    local reach rc=0
+    reach=$(podman exec "$NAME" python3 /opt/bmcoop/netcheck.py 2>/dev/null) || rc=$?
+    reach=$(printf '%s' "$reach" | paste -sd, | sed 's/,/, /g')
+    case "$LAN_ISOLATION:$rc" in
+      on:0)  ok "the server is walled off from your home network ($reach)" ;;
+      on:1)  warn "LAN isolation is on but the server can reach your network ($reach): ./bmcoop stop && ./bmcoop start" ;;
+      off:*) note "LAN isolation is off, so the server can reach your router and other devices ($reach)" ;;
+      *)     note "could not tell whether the server is walled off from your home network ($reach)" ;;
+    esac
+    pub=$(console_lines | awk '/\[STEAM\] +Public IP is/ { ip = $NF } END { sub(/\.$/, "", ip); print ip }')
+    if [ -n "$pub" ]; then
+      note "Steam sees this server at $pub. If your router's WAN address is different, your ISP uses carrier-grade NAT and a port-forward cannot work"
+      [[ $pub =~ ^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\. ]] && warn "$pub is a carrier-grade NAT address: port-forwarding will not reach this PC"
+    fi
+  else
+    note "server is stopped, so the port is closed (start it to test from outside)"
+  fi
+  if command -v ufw >/dev/null 2>&1; then
+    if grep -qs '^ENABLED=yes' /etc/ufw/ufw.conf; then
+      if [ -r "$rules" ]; then
+        if grep -qsE -- "-p udp .*--dport $PORT .*-j ACCEPT" "$rules"; then ok "ufw is on and allows UDP $PORT"
+        else warn "ufw is on and has no rule for UDP $PORT: sudo ufw allow $PORT/udp comment 'Black Mesa co-op'"; fi
+      else
+        note "ufw is on; check it allows UDP $PORT: sudo ufw status"
+      fi
+    else
+      note "ufw is installed but switched off (ENABLED=no in /etc/ufw/ufw.conf)"
+    fi
+  fi
+  # ufw is not the only firewall. A rules file that drops incoming traffic and
+  # never mentions the port keeps out everyone who is not on this PC, while
+  # every check made from this PC itself still passes.
+  local nftconf=/etc/nftables.conf
+  if [ -r "$nftconf" ] && grep -qs 'hook input' "$nftconf" && grep -qs 'policy drop' "$nftconf"; then
+    if grep -qsE "(^|[^0-9])$PORT([^0-9]|\$)" "$nftconf"; then ok "the nftables rules in $nftconf mention port $PORT"
+    else warn "the nftables rules in $nftconf drop incoming traffic and have no rule for UDP $PORT, so nobody outside this PC can reach the server. Add \"udp dport $PORT accept\" to the input chain there, then: sudo nft -f $nftconf"; fi
+  else
+    note "if this PC runs another firewall (nftables, firewalld, iptables), allow incoming UDP $PORT in it"
+  fi
+
+  say
+  if [ "$problems" = 0 ]; then say "No problems found."; else say "$problems thing(s) to fix, marked FIX above."; fi
+  return $((problems > 0))
+}
+
+usage() {
+  cat <<'EOF'
+usage: ./bmcoop <command>
+
+  init <folder>        create config.env (generates a join password, finds your Steam folders)
+  install [bm|bshift]  set up the Black Mesa campaign (bm, default) or add Blue Shift (bshift)
+  start [bm|bshift] [map] [--fresh]
+                       start a profile; resumes the last map reached unless a map or --fresh is given
+  stop                 save equipment, ask the server to quit, stop the container
+  status               is it running, which map, who is on
+  info                 the lines to send to people joining
+  save                 save what everyone connected is carrying (stop does this too)
+  load [player]        hand saved equipment back to everyone connected, or to one player
+  cmd <command>        run one server console command, e.g. ./bmcoop cmd status
+  console              interactive server console
+  logs [lines]         follow the server console output
+  doctor               check the installation, versions and network settings
+  update               after a game update: fetch the new server build and reinstall on top
+  repair               like update, and SteamCMD verifies every server file
+EOF
+}
+
+main() {
+  local cmd=${1:-}
+  [ $# -gt 0 ] && shift
+  command -v podman >/dev/null || die "podman is not installed"
+  case "$cmd" in
+    init)    cmd_init "$@" ;;
+    build)   cmd_build "$@" ;;
+    install) cmd_install "$@" ;;
+    update)  cmd_update update ;;
+    repair)  cmd_update repair ;;
+    start)   cmd_start "$@" ;;
+    stop)    cmd_stop "$@" ;;
+    status)  cmd_status "$@" ;;
+    info)    cmd_info "$@" ;;
+    save)    cmd_save "$@" ;;
+    load)    cmd_load "$@" ;;
+    cmd)     cmd_cmd "$@" ;;
+    console) cmd_console "$@" ;;
+    logs)    cmd_logs "$@" ;;
+    doctor)  cmd_doctor "$@" ;;
+    ''|help|-h|--help) usage ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+main "$@"
